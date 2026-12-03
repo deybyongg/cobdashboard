@@ -68,6 +68,21 @@ if (!empty($startDate) && !empty($endDate)) {
 
 //
 
+$stmtAlertCount = $pdo->query("
+    SELECT COUNT(*)
+    FROM cob_daily_summary
+    WHERE
+        application_exceed_duration > INTERVAL '0'
+        OR system_wide_exceed_duration > INTERVAL '0'
+        OR reporting_exceed_duration > INTERVAL '0'
+        OR start_of_day_exceed_duration > INTERVAL '0'
+        OR online_exceed_duration > INTERVAL '0'
+");
+$alertTotalRows = (int) $stmtAlertCount->fetchColumn();
+$alertTotalPages = max(1, (int) ceil($alertTotalRows / $alertRowsPerPage));
+$alertPage = min($alertPage, $alertTotalPages);
+$alertOffset = ($alertPage - 1) * $alertRowsPerPage;
+
 $sqlAlerts = "
     SELECT
         cob_date,
@@ -248,6 +263,12 @@ $stmtMonthlyAverage = $pdo->query($sqlMonthlyAverage);
 $monthlyAverageRows = $stmtMonthlyAverage->fetchAll(PDO::FETCH_ASSOC);
 
 //
+
+$stmtHistoryCount = $pdo->query("SELECT COUNT(*) FROM cob_daily_summary");
+$historyTotalRows = (int) $stmtHistoryCount->fetchColumn();
+$historyTotalPages = max(1, (int) ceil($historyTotalRows / $historyRowsPerPage));
+$historyPage = min($historyPage, $historyTotalPages);
+$historyOffset = ($historyPage - 1) * $historyRowsPerPage;
 
 $sqlHistory = "
     SELECT
