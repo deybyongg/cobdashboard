@@ -1,10 +1,48 @@
 <?php
 require_once "config/db.php";
 
-$quickRange = $_GET['range'] ?? '7';
-$startDate = $_GET['start_date'] ?? '';
-$endDate = $_GET['end_date'] ?? '';
-$avgStageFilter = $_GET['avg_stage_filter'] ?? 'selected';
+$quickRange = is_string($_GET['range'] ?? null) ? $_GET['range'] : '7';
+$startDate = is_string($_GET['start_date'] ?? null) ? $_GET['start_date'] : '';
+$endDate = is_string($_GET['end_date'] ?? null) ? $_GET['end_date'] : '';
+$avgStageFilter = is_string($_GET['avg_stage_filter'] ?? null) ? $_GET['avg_stage_filter'] : 'selected';
+$averageFilterLabels = [
+    'selected' => 'Selected date range',
+    'this_month' => 'This month',
+    'last_month' => 'Last month',
+    'last_3_months' => 'Last 3 months',
+    'all' => 'All data'
+];
+if (!isset($averageFilterLabels[$avgStageFilter])) {
+    $avgStageFilter = 'selected';
+}
+$filterError = '';
+
+if (!in_array($quickRange, ['3', '7', '30', 'custom'], true)) {
+    $quickRange = '7';
+}
+
+function isValidDateInput($value) {
+    $date = DateTime::createFromFormat('!Y-m-d', $value);
+    return $date && $date->format('Y-m-d') === $value;
+}
+
+$customRangeRequested = $quickRange === 'custom' || $startDate !== '' || $endDate !== '';
+if ($customRangeRequested) {
+    if (
+        $startDate === '' ||
+        $endDate === '' ||
+        !isValidDateInput($startDate) ||
+        !isValidDateInput($endDate) ||
+        $startDate > $endDate
+    ) {
+        $filterError = 'Choose a valid start and end date, with the start date on or before the end date.';
+        $startDate = '';
+        $endDate = '';
+        $quickRange = '7';
+    } else {
+        $quickRange = 'custom';
+    }
+}
 
 $alertPage = isset($_GET['alert_page']) ? max(1, (int)$_GET['alert_page']) : 1;
 $historyPage = isset($_GET['history_page']) ? max(1, (int)$_GET['history_page']) : 1;
@@ -40,6 +78,13 @@ $thresholdMap = [
 ];
 
 $thresholds = $thresholdMap[$bank] ?? $thresholdMap['cardbank'];
+$stageDefinitions = [
+    ['key' => 'application', 'label' => 'Application', 'exceed_key' => 'application_exceed_duration'],
+    ['key' => 'systemWide', 'label' => 'System Wide', 'exceed_key' => 'system_wide_exceed_duration'],
+    ['key' => 'reporting', 'label' => 'Reporting', 'exceed_key' => 'reporting_exceed_duration'],
+    ['key' => 'startOfDay', 'label' => 'Start of Day', 'exceed_key' => 'start_of_day_exceed_duration'],
+    ['key' => 'online', 'label' => 'Online', 'exceed_key' => 'online_exceed_duration']
+];
 
 if (!empty($startDate) && !empty($endDate)) {
     $filterStartDate = $startDate;
@@ -63,6 +108,11 @@ function intervalToMinutes($value) {
     if (count($parts) < 3) return 0;
 
     return ((int)$parts[0] * 60) + (int)$parts[1] + ((int)$parts[2] / 60);
+}
+
+function formatMinutes($minutes) {
+    $totalMinutes = (int) round($minutes);
+    return sprintf('%02d:%02d', intdiv($totalMinutes, 60), $totalMinutes % 60);
 }
 
 function buildUrl($params = []) {
@@ -92,15 +142,42 @@ foreach ($trendData as $row) {
     $stageData[] = intervalToMinutes($row['stage_duration']);
 }
 
-$hasExceed = false;
-
+$latestExceedStages = [];
 if ($latest) {
-    $hasExceed =
-        $latest['application_exceed_duration'] != '00:00:00' ||
-        $latest['system_wide_exceed_duration'] != '00:00:00' ||
-        $latest['reporting_exceed_duration'] != '00:00:00' ||
-        $latest['start_of_day_exceed_duration'] != '00:00:00' ||
-        $latest['online_exceed_duration'] != '00:00:00';
+    foreach ($stageDefinitions as $stage) {
+        $duration = $latest[$stage['exceed_key']] ?? '00:00:00';
+        if ($duration !== '00:00:00') {
+            $latestExceedStages[] = [
+                'label' => $stage['label'],
+                'duration' => $duration
+            ];
+        }
+    }
+}
+$hasExceed = !empty($latestExceedStages);
+$statusLabel = !$latest ? 'NO DATA' : ($hasExceed ? 'EXCEEDED' : 'NORMAL');
+$statusClass = !$latest ? 'status-unknown' : ($hasExceed ? 'status-alert' : 'status-normal');
+
+$alertDisplayRows = [];
+foreach ($alerts as $alert) {
+    foreach ($stageDefinitions as $stage) {
+        $duration = $alert[$stage['exceed_key']] ?? '00:00:00';
+        if ($duration !== '00:00:00') {
+            $alertDisplayRows[] = [
+                'date' => $alert['cob_date'],
+                'stage' => $stage['label'],
+                'duration' => $duration
+            ];
+        }
+    }
+}
+
+$filterSummary = $quickRange === 'custom'
+    ? $startDate . ' to ' . $endDate
+    : 'Last ' . $quickRange . ' COB records';
+$stageThresholdSummary = [];
+foreach ($stageDefinitions as $stage) {
+    $stageThresholdSummary[] = $stage['label'] . ' ' . formatMinutes($thresholds[$stage['key']]);
 }
 ?>
 
@@ -108,7 +185,6 @@ if ($latest) {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="refresh" content="60">
     <title>Outsource Monitoring</title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
@@ -139,55 +215,57 @@ if ($latest) {
 
         <div class="container-fluid p-4">
 
-            <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="d-flex justify-content-between align-items-center mb-2 dashboard-header">
                 <div>
                     <h1 class="dashboard-title">Dashboard</h1>
                     <div class="title-line mb-2"></div>
 
                 </div>
 
-                <div class="d-flex gap-3 align-items-center">
+                <div class="d-flex gap-3 align-items-center dashboard-header-controls">
                     <div class="filter-box">
-
-                        📅
-
-                        <?php if (!empty($startDate) && !empty($endDate)): ?>
-
-                            <?= htmlspecialchars($startDate) ?>
-                            to
-                            <?= htmlspecialchars($endDate) ?>
-
-                        <?php else: ?>
-
-                            Last <?= htmlspecialchars($quickRange) ?> days
-
-                        <?php endif; ?>
-
+                        <i class="bi bi-calendar-range" aria-hidden="true"></i>
+                        <span><?= htmlspecialchars($filterSummary) ?></span>
                     </div>
 
-                    <div class="d-flex gap-2">
+                    <div class="d-flex gap-2 bank-switcher" role="group" aria-label="Select institution">
 
-                        <a href="index.php?bank=cardbank&range=7"
-                        class="bank-btn <?= $bank === 'cardbank' ? 'active' : '' ?>">
+                        <a href="<?= htmlspecialchars(buildUrl(['bank' => 'cardbank', 'alert_page' => 1, 'history_page' => 1])) ?>"
+                        class="bank-btn <?= $bank === 'cardbank' ? 'active' : '' ?>"
+                        <?= $bank === 'cardbank' ? 'aria-current="page"' : '' ?>>
                             CARD Bank
                         </a>
 
-                        <a href="index.php?bank=sme&range=7"
-                        class="bank-btn <?= $bank === 'sme' ? 'active' : '' ?>">
+                        <a href="<?= htmlspecialchars(buildUrl(['bank' => 'sme', 'alert_page' => 1, 'history_page' => 1])) ?>"
+                        class="bank-btn <?= $bank === 'sme' ? 'active' : '' ?>"
+                        <?= $bank === 'sme' ? 'aria-current="page"' : '' ?>>
                             CARD SME
                         </a>
 
-                        <a href="index.php?bank=rbi&range=7"
-                        class="bank-btn <?= $bank === 'rbi' ? 'active' : '' ?>">
+                        <a href="<?= htmlspecialchars(buildUrl(['bank' => 'rbi', 'alert_page' => 1, 'history_page' => 1])) ?>"
+                        class="bank-btn <?= $bank === 'rbi' ? 'active' : '' ?>"
+                        <?= $bank === 'rbi' ? 'aria-current="page"' : '' ?>>
                             CARD RBI
                         </a>
 
+                    </div>
+
+                    <div class="refresh-control">
+                        <span class="refresh-status">
+                            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                            Updated <time id="last-updated" datetime="<?= htmlspecialchars(date(DATE_ATOM)) ?>"><?= htmlspecialchars(date('H:i:s')) ?></time>
+                            <span id="refresh-countdown">| Refreshes in 60s</span>
+                        </span>
+                        <button id="refresh-toggle" class="refresh-toggle" type="button" aria-pressed="false">
+                            <i class="bi bi-pause-fill" aria-hidden="true"></i>
+                            <span>Pause refresh</span>
+                        </button>
                     </div>
                 </div>
             </div>
 
             <div class="row g-4 mb-3">
-                <div class="col-md-3">
+                <div class="col-12 col-sm-6 col-xl-3">
                     <div class="card card-box kpi-card">
                         <div class="card-body d-flex justify-content-between align-items-center">
 
@@ -214,7 +292,7 @@ if ($latest) {
                     </div>
                 </div>
 
-                <div class="col-md-3">
+                <div class="col-12 col-sm-6 col-xl-3">
                     <div class="card card-box kpi-card success-border">
                         <div class="card-body d-flex justify-content-between align-items-center">
 
@@ -240,7 +318,7 @@ if ($latest) {
                     </div>
                 </div>
 
-                <div class="col-md-3">
+                <div class="col-12 col-sm-6 col-xl-3">
                     <div class="card card-box kpi-card">
                         <div class="card-body d-flex justify-content-between align-items-center">
 
@@ -268,8 +346,8 @@ if ($latest) {
                     </div>
                 </div>
 
-                <div class="col-md-3">
-                    <div class="card card-box kpi-card <?= $hasExceed ? 'alert-border' : 'success-border' ?>">
+                <div class="col-12 col-sm-6 col-xl-3">
+                    <div class="card card-box kpi-card <?= !$latest ? 'neutral-border' : ($hasExceed ? 'alert-border' : 'success-border') ?>">
                         <div class="card-body d-flex justify-content-between align-items-center">
 
                             <div>
@@ -277,17 +355,26 @@ if ($latest) {
                                     Status
                                 </div>
 
-                                <div class="kpi-value <?= $hasExceed ? 'status-alert' : 'status-normal' ?>">
-                                    <?= $hasExceed ? 'EXCEEDED' : 'NORMAL' ?>
+                                <div class="kpi-value <?= $statusClass ?>">
+                                    <?= $statusLabel ?>
                                 </div>
 
-                                <div class="kpi-subtext">
-                                    <?= $hasExceed ? 'Threshold exceeded detected' : 'All stages within threshold' ?>
-                                </div>
+                                    <div class="kpi-subtext">
+                                        <?= $latest ? 'Latest COB ' . htmlspecialchars($latest['cob_date']) : 'No COB records available' ?>
+                                    </div>
+                                    <?php if ($hasExceed): ?>
+                                        <ul class="status-exceed-list">
+                                            <?php foreach ($latestExceedStages as $stage): ?>
+                                                <li><?= htmlspecialchars($stage['label']) ?> exceeded by <?= htmlspecialchars($stage['duration']) ?></li>
+                                            <?php endforeach; ?>
+                                        </ul>
+                                    <?php elseif ($latest): ?>
+                                        <div class="status-clear-note">All stages within threshold</div>
+                                    <?php endif; ?>
                             </div>
 
-                            <div class="kpi-icon red">
-                                <i class="bi bi-exclamation-triangle"></i>
+                                <div class="kpi-icon <?= !$latest ? 'blue' : ($hasExceed ? 'red' : 'green') ?>">
+                                    <i class="bi <?= !$latest ? 'bi-question-circle' : ($hasExceed ? 'bi-exclamation-triangle' : 'bi-check-circle') ?>" aria-hidden="true"></i>
                             </div>
 
                         </div>
@@ -300,40 +387,52 @@ if ($latest) {
                     <form method="GET" class="row g-3 align-items-end">
 
                         <input type="hidden" name="bank" value="<?= htmlspecialchars($bank) ?>">
+                        <input type="hidden" name="avg_stage_filter" value="<?= htmlspecialchars($avgStageFilter) ?>">
+
+                        <?php if ($filterError !== ''): ?>
+                            <div class="col-12">
+                                <div class="alert alert-warning mb-0" role="alert">
+                                    <?= htmlspecialchars($filterError) ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
 
                         <div class="col-md-3">
-                            <label class="form-label fw-bold">Start Date</label>
+                            <label for="start-date" class="form-label fw-bold">Start Date</label>
                             <input type="date"
+                                id="start-date"
                                 name="start_date"
                                 class="form-control"
                                 value="<?= htmlspecialchars($startDate) ?>">
                         </div>
 
                         <div class="col-md-3">
-                            <label class="form-label fw-bold">End Date</label>
+                            <label for="end-date" class="form-label fw-bold">End Date</label>
                             <input type="date"
+                                id="end-date"
                                 name="end_date"
                                 class="form-control"
                                 value="<?= htmlspecialchars($endDate) ?>">
                         </div>
 
                         <div class="col-md-3">
-                            <label class="form-label fw-bold">Quick Range</label>
-                            <select name="range" class="form-select">
-                                <option value="3" <?= $quickRange === '3' ? 'selected' : '' ?>>Last 3 Days</option>
-                                <option value="7" <?= $quickRange === '7' ? 'selected' : '' ?>>Last 7 Days</option>
-                                <option value="30" <?= $quickRange === '30' ? 'selected' : '' ?>>Last 30 Days</option>
+                            <label for="quick-range" class="form-label fw-bold">Date Range</label>
+                            <select id="quick-range" name="range" class="form-select">
+                                <option value="3" <?= $quickRange === '3' ? 'selected' : '' ?>>Last 3 COB records</option>
+                                <option value="7" <?= $quickRange === '7' ? 'selected' : '' ?>>Last 7 COB records</option>
+                                <option value="30" <?= $quickRange === '30' ? 'selected' : '' ?>>Last 30 COB records</option>
+                                <option value="custom" <?= $quickRange === 'custom' ? 'selected' : '' ?>>Custom dates</option>
                             </select>
                         </div>
 
                         <div class="col-md-3 d-flex gap-2">
                             <button type="submit" class="apply-filter-btn w-100">
-                                Apply Filter
+                                <i class="bi bi-funnel" aria-hidden="true"></i> Apply Filter
                             </button>
 
                             <a href="index.php?bank=<?= urlencode($bank) ?>&range=7"
                             class="reset-btn w-100">
-                                Reset
+                                <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Reset
                             </a>
                         </div>
 
@@ -342,23 +441,33 @@ if ($latest) {
             </div>
 
             <div id="charts" class="row g-2">
-                <div class="col-md-6">
+                <div class="col-12 col-xl-6">
                     <div class="card card-box chart-card">
                         <div class="card-body">
                             <h4 class="mb-4">COB Duration per Stage</h4>
+                            <p class="chart-context">Dashed markers show stage limits (HH:MM): <?= htmlspecialchars(implode(' | ', $stageThresholdSummary)) ?></p>
                             <div class="chart-container">
-                                <canvas id="stageChart"></canvas>
+                                <?php if (!empty($trendData)): ?>
+                                    <canvas id="stageChart" role="img" aria-label="COB duration per stage over the selected date range"></canvas>
+                                <?php else: ?>
+                                    <div class="chart-empty-state">No COB records found for this date range.</div>
+                                <?php endif; ?>
                             </div>
                         </div>
                     </div>
                 </div>
 
-                <div class="col-md-6">
+                <div class="col-12 col-xl-6">
                     <div class="card card-box chart-card">
                         <div class="card-body">
-                            <h4 class="mb-4">Total COB Duration</h4>
+                            <h4 class="mb-2">Total COB Duration</h4>
+                            <p class="chart-context">Compare the full COB duration with the sum of the individual stage durations.</p>
                             <div class="chart-container">
-                                <canvas id="totalChart"></canvas>
+                                <?php if (!empty($trendData)): ?>
+                                    <canvas id="totalChart" role="img" aria-label="Total COB duration compared with stage duration over the selected date range"></canvas>
+                                <?php else: ?>
+                                    <div class="chart-empty-state">No COB records found for this date range.</div>
+                                <?php endif; ?>
                             </div>
                         </div>
                     </div>
@@ -368,7 +477,7 @@ if ($latest) {
             <div id="analytics" class="row g-4 mt-1">
 
                 <!-- AVERAGE STAGE DURATION -->
-                <div id="average-stage-card" class="col-md-4">
+                <div id="average-stage-card" class="col-12 col-md-6 col-xl-4">
                     <div class="card card-box analytics-card">
                         <div class="card-body">
                             <div class="d-flex justify-content-between align-items-start mb-4">
@@ -378,7 +487,7 @@ if ($latest) {
                                     </h4>
 
                                     <small class="text-muted">
-                                        Based on selected average filter
+                                        <?= htmlspecialchars($averageFilterLabels[$avgStageFilter]) ?>
                                     </small>
                                 </div>
 
@@ -389,44 +498,44 @@ if ($latest) {
                                             class="analytics-filter-btn dropdown-toggle"
                                             type="button"
                                             data-bs-toggle="dropdown"
-                                            aria-expanded="false">
-
-                                            ⚙
-
+                                            aria-expanded="false"
+                                            aria-label="Choose average period"
+                                            title="Choose average period">
+                                            <i class="bi bi-sliders" aria-hidden="true"></i>
                                         </button>
 
                                         <ul class="dropdown-menu dropdown-menu-end">
                                             <li>
                                                 <a class="dropdown-item"
-                                                href="index.php?bank=<?= urlencode($bank) ?>&range=<?= urlencode($quickRange) ?>&avg_stage_filter=selected#average-stage-card">
+                                                href="<?= htmlspecialchars(buildUrl(['avg_stage_filter' => 'selected'])) ?>#average-stage-card">
                                                     Selected Filter
                                                 </a>
                                             </li>
 
                                             <li>
                                                 <a class="dropdown-item"
-                                                href="index.php?bank=<?= urlencode($bank) ?>&range=<?= urlencode($quickRange) ?>&avg_stage_filter=this_month#average-stage-card">
+                                                href="<?= htmlspecialchars(buildUrl(['avg_stage_filter' => 'this_month'])) ?>#average-stage-card">
                                                     This Month
                                                 </a>
                                             </li>
 
                                             <li>
                                                 <a class="dropdown-item"
-                                                href="index.php?bank=<?= urlencode($bank) ?>&range=<?= urlencode($quickRange) ?>&avg_stage_filter=last_month#average-stage-card">
+                                                href="<?= htmlspecialchars(buildUrl(['avg_stage_filter' => 'last_month'])) ?>#average-stage-card">
                                                     Last Month
                                                 </a>
                                             </li>
 
                                             <li>
                                                 <a class="dropdown-item"
-                                                href="index.php?bank=<?= urlencode($bank) ?>&range=<?= urlencode($quickRange) ?>&avg_stage_filter=last_3_months#average-stage-card">
+                                                href="<?= htmlspecialchars(buildUrl(['avg_stage_filter' => 'last_3_months'])) ?>#average-stage-card">
                                                     Last 3 Months
                                                 </a>
                                             </li>
 
                                             <li>
                                                 <a class="dropdown-item"
-                                                href="index.php?bank=<?= urlencode($bank) ?>&range=<?= urlencode($quickRange) ?>&avg_stage_filter=all#average-stage-card">
+                                                href="<?= htmlspecialchars(buildUrl(['avg_stage_filter' => 'all'])) ?>#average-stage-card">
                                                     All Data
                                                 </a>
                                             </li>
@@ -477,7 +586,7 @@ if ($latest) {
                 </div>
 
                 <!-- WEEKLY AVG TOTAL COB -->
-                <div class="col-md-4">
+                <div class="col-12 col-md-6 col-xl-4">
                     <div class="card card-box analytics-card">
                         <div class="card-body">
                             <div class="d-flex justify-content-between align-items-center mb-4">
@@ -513,7 +622,7 @@ if ($latest) {
                 </div>
 
                 <!-- MONTHLY AVG TOTAL COB -->
-                <div class="col-md-4">
+                <div class="col-12 col-md-6 col-xl-4">
                     <div class="card card-box analytics-card">
                         <div class="card-body">
                             <div class="d-flex justify-content-between align-items-center mb-4">
@@ -550,10 +659,11 @@ if ($latest) {
             </div>
 
             <div class="row g-4 mt-2">
-                <div class="col-md-6">
+                <div class="col-12 col-lg-6">
                     <div id="exceed-alerts" class="card card-box h-100">
                         <div class="card-body">
                             <h4 class="mb-2">Recent Exceed Alerts</h4>
+                            <p class="summary-context">Latest alerting COB records across all dates</p>
 
                             <div class="table-responsive">
                                 <table class="table table-hover align-middle">
@@ -565,74 +675,50 @@ if ($latest) {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        <?php if (!empty($alerts)): ?>
-                                            <?php foreach ($alerts as $alert): ?>
-
-                                                <?php if ($alert['application_exceed_duration'] !== '00:00:00'): ?>
-                                                    <tr>
-                                                        <td><?= htmlspecialchars($alert['cob_date']) ?></td>
-                                                        <td>Application</td>
-                                                        <td class="text-danger fw-bold"><?= htmlspecialchars($alert['application_exceed_duration']) ?></td>
-                                                    </tr>
-                                                <?php endif; ?>
-
-                                                <?php if ($alert['system_wide_exceed_duration'] !== '00:00:00'): ?>
-                                                    <tr>
-                                                        <td><?= htmlspecialchars($alert['cob_date']) ?></td>
-                                                        <td>System Wide</td>
-                                                        <td class="text-danger fw-bold"><?= htmlspecialchars($alert['system_wide_exceed_duration']) ?></td>
-                                                    </tr>
-                                                <?php endif; ?>
-
-                                                <?php if ($alert['reporting_exceed_duration'] !== '00:00:00'): ?>
-                                                    <tr>
-                                                        <td><?= htmlspecialchars($alert['cob_date']) ?></td>
-                                                        <td>Reporting</td>
-                                                        <td class="text-danger fw-bold"><?= htmlspecialchars($alert['reporting_exceed_duration']) ?></td>
-                                                    </tr>
-                                                <?php endif; ?>
-
-                                                <?php if ($alert['start_of_day_exceed_duration'] !== '00:00:00'): ?>
-                                                    <tr>
-                                                        <td><?= htmlspecialchars($alert['cob_date']) ?></td>
-                                                        <td>Start of Day</td>
-                                                        <td class="text-danger fw-bold"><?= htmlspecialchars($alert['start_of_day_exceed_duration']) ?></td>
-                                                    </tr>
-                                                <?php endif; ?>
-
-                                                <?php if ($alert['online_exceed_duration'] !== '00:00:00'): ?>
-                                                    <tr>
-                                                        <td><?= htmlspecialchars($alert['cob_date']) ?></td>
-                                                        <td>Online</td>
-                                                        <td class="text-danger fw-bold"><?= htmlspecialchars($alert['online_exceed_duration']) ?></td>
-                                                    </tr>
-                                                <?php endif; ?>
-
+                                        <?php if (!empty($alertDisplayRows)): ?>
+                                            <?php foreach ($alertDisplayRows as $alertRow): ?>
+                                                <tr>
+                                                    <td><?= htmlspecialchars($alertRow['date']) ?></td>
+                                                    <td><?= htmlspecialchars($alertRow['stage']) ?></td>
+                                                    <td class="text-danger fw-bold"><?= htmlspecialchars($alertRow['duration']) ?></td>
+                                                </tr>
                                             <?php endforeach; ?>
                                         <?php else: ?>
                                             <tr>
-                                                <td colspan="3" class="text-center text-success fw-bold">
-                                                    No exceed alerts found.
+                                                <td colspan="3" class="text-center">
+                                                    <span class="empty-state-icon"><i class="bi bi-check-circle" aria-hidden="true"></i></span>
+                                                    <span class="text-success fw-bold">No exceed alerts found.</span>
                                                 </td>
                                             </tr>
                                         <?php endif; ?>
                                     </tbody>
                                 </table>
 
-                                <div class="d-flex justify-content-end gap-2 mt-3">
+                                <div class="table-pagination">
+                                    <span class="pagination-summary">
+                                        <?= $alertTotalRows === 0 ? 'No records' : 'COB records ' . ($alertOffset + 1) . '-' . min($alertOffset + $alertRowsPerPage, $alertTotalRows) . ' of ' . $alertTotalRows ?>
+                                    </span>
+                                    <div class="d-flex gap-2">
 
-                                    <?php if ($alertPage > 1): ?>
-                                        <a href="<?= htmlspecialchars(buildUrl(['alert_page' => $alertPage - 1])) ?>#exceed-alerts"
-                                        class="pagination-btn">
-                                            Previous
-                                        </a>
-                                    <?php endif; ?>
+                                        <?php if ($alertPage > 1): ?>
+                                            <a href="<?= htmlspecialchars(buildUrl(['alert_page' => $alertPage - 1])) ?>#exceed-alerts"
+                                            class="pagination-btn">
+                                                Previous
+                                            </a>
+                                        <?php else: ?>
+                                            <span class="pagination-btn disabled" aria-disabled="true">Previous</span>
+                                        <?php endif; ?>
 
-                                        <a href="<?= htmlspecialchars(buildUrl(['alert_page' => $alertPage + 1])) ?>#exceed-alerts"
-                                        class="pagination-btn">
-                                            Next
-                                        </a>
+                                        <?php if ($alertPage < $alertTotalPages): ?>
+                                            <a href="<?= htmlspecialchars(buildUrl(['alert_page' => $alertPage + 1])) ?>#exceed-alerts"
+                                            class="pagination-btn">
+                                                Next
+                                            </a>
+                                        <?php else: ?>
+                                            <span class="pagination-btn disabled" aria-disabled="true">Next</span>
+                                        <?php endif; ?>
 
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -640,49 +726,50 @@ if ($latest) {
                 </div>
 
                 <!-- OPERATIONAL SUMMARY -->
-                <div class="col-md-3">
+                <div class="col-12 col-sm-6 col-lg-3">
 
                     <!-- THRESHOLD SUMMARY -->
                     <div class="card card-box mb-4">
                         <div class="card-body">
                             <h4 class="mb-2">
-                                Threshold Summary
+                                All-time Threshold Summary
                             </h4>
+                            <p class="summary-context">Across all available COB records</p>
 
                             <div class="summary-list">
 
                                 <div class="summary-item">
                                     <span>Application</span>
-                                    <strong class="<?= $thresholdSummary['application_alerts'] > 0 ? 'text-danger' : 'text-success' ?>">
-                                        <?= $thresholdSummary['application_alerts'] > 0 ? 'ALERT' : 'NORMAL' ?>
+                                    <strong class="<?= $thresholdSummary['application_alerts'] > 0 ? 'text-danger' : 'text-success' ?>" aria-label="<?= (int) $thresholdSummary['application_alerts'] ?> alerts">
+                                        <?= (int) $thresholdSummary['application_alerts'] ?> alerts
                                     </strong>
                                 </div>
 
                                 <div class="summary-item">
                                     <span>System Wide</span>
-                                    <strong class="<?= $thresholdSummary['system_wide_alerts'] > 0 ? 'text-danger' : 'text-success' ?>">
-                                        <?= $thresholdSummary['system_wide_alerts'] > 0 ? 'ALERT' : 'NORMAL' ?>
+                                    <strong class="<?= $thresholdSummary['system_wide_alerts'] > 0 ? 'text-danger' : 'text-success' ?>" aria-label="<?= (int) $thresholdSummary['system_wide_alerts'] ?> alerts">
+                                        <?= (int) $thresholdSummary['system_wide_alerts'] ?> alerts
                                     </strong>
                                 </div>
 
                                 <div class="summary-item">
                                     <span>Reporting</span>
-                                    <strong class="<?= $thresholdSummary['reporting_alerts'] > 0 ? 'text-danger' : 'text-success' ?>">
-                                        <?= $thresholdSummary['reporting_alerts'] > 0 ? 'ALERT' : 'NORMAL' ?>
+                                    <strong class="<?= $thresholdSummary['reporting_alerts'] > 0 ? 'text-danger' : 'text-success' ?>" aria-label="<?= (int) $thresholdSummary['reporting_alerts'] ?> alerts">
+                                        <?= (int) $thresholdSummary['reporting_alerts'] ?> alerts
                                     </strong>
                                 </div>
 
                                 <div class="summary-item">
                                     <span>Start of Day</span>
-                                    <strong class="<?= $thresholdSummary['start_of_day_alerts'] > 0 ? 'text-danger' : 'text-success' ?>">
-                                        <?= $thresholdSummary['start_of_day_alerts'] > 0 ? 'ALERT' : 'NORMAL' ?>
+                                    <strong class="<?= $thresholdSummary['start_of_day_alerts'] > 0 ? 'text-danger' : 'text-success' ?>" aria-label="<?= (int) $thresholdSummary['start_of_day_alerts'] ?> alerts">
+                                        <?= (int) $thresholdSummary['start_of_day_alerts'] ?> alerts
                                     </strong>
                                 </div>
 
                                 <div class="summary-item">
                                     <span>Online</span>
-                                    <strong class="<?= $thresholdSummary['online_alerts'] > 0 ? 'text-danger' : 'text-success' ?>">
-                                        <?= $thresholdSummary['online_alerts'] > 0 ? 'ALERT' : 'NORMAL' ?>
+                                    <strong class="<?= $thresholdSummary['online_alerts'] > 0 ? 'text-danger' : 'text-success' ?>" aria-label="<?= (int) $thresholdSummary['online_alerts'] ?> alerts">
+                                        <?= (int) $thresholdSummary['online_alerts'] ?> alerts
                                     </strong>
                                 </div>
 
@@ -692,13 +779,14 @@ if ($latest) {
 
                 </div>
 
-                <div class="col-md-3">
+                <div class="col-12 col-sm-6 col-lg-3">
                     <!-- MOST EXCEEDED STAGE -->
                     <div class="card card-box">
                         <div class="card-body">
                             <h4 class="mb-2">
                                 Most Exceeded Stage
                             </h4>
+                            <p class="summary-context">Exceedances across all available records</p>
 
                         <div class="summary-list">
 
@@ -728,6 +816,9 @@ if ($latest) {
             <div id="historical-data" class="card card-box mt-4">
                 <div class="card-body">
                     <h4 class="mb-4">Historical COB Records</h4>
+                    <p class="pagination-summary mb-2">
+                        <?= $historyTotalRows === 0 ? 'No records' : 'Showing ' . ($historyOffset + 1) . '-' . min($historyOffset + $historyRowsPerPage, $historyTotalRows) . ' of ' . $historyTotalRows . ' records' ?>
+                    </p>
 
                     <div class="table-responsive">
                         <table class="table table-hover table-striped align-middle text-center">
@@ -750,22 +841,27 @@ if ($latest) {
                                         <tr>
                                             <td><?= htmlspecialchars($row['cob_date']) ?></td>
                                             <td class="<?= $row['application_exceed_duration'] !== '00:00:00' ? 'table-danger fw-bold' : '' ?>">
+                                                <?php if ($row['application_exceed_duration'] !== '00:00:00'): ?><span class="visually-hidden">Exceeded threshold: </span><?php endif; ?>
                                                 <?= htmlspecialchars($row['application_duration']) ?>
                                             </td>
 
                                             <td class="<?= $row['system_wide_exceed_duration'] !== '00:00:00' ? 'table-danger fw-bold' : '' ?>">
+                                                <?php if ($row['system_wide_exceed_duration'] !== '00:00:00'): ?><span class="visually-hidden">Exceeded threshold: </span><?php endif; ?>
                                                 <?= htmlspecialchars($row['system_wide_duration']) ?>
                                             </td>
 
                                             <td class="<?= $row['reporting_exceed_duration'] !== '00:00:00' ? 'table-danger fw-bold' : '' ?>">
+                                                <?php if ($row['reporting_exceed_duration'] !== '00:00:00'): ?><span class="visually-hidden">Exceeded threshold: </span><?php endif; ?>
                                                 <?= htmlspecialchars($row['reporting_duration']) ?>
                                             </td>
 
                                             <td class="<?= $row['start_of_day_exceed_duration'] !== '00:00:00' ? 'table-danger fw-bold' : '' ?>">
+                                                <?php if ($row['start_of_day_exceed_duration'] !== '00:00:00'): ?><span class="visually-hidden">Exceeded threshold: </span><?php endif; ?>
                                                 <?= htmlspecialchars($row['start_of_day_duration']) ?>
                                             </td>
 
                                             <td class="<?= $row['online_exceed_duration'] !== '00:00:00' ? 'table-danger fw-bold' : '' ?>">
+                                                <?php if ($row['online_exceed_duration'] !== '00:00:00'): ?><span class="visually-hidden">Exceeded threshold: </span><?php endif; ?>
                                                 <?= htmlspecialchars($row['online_duration']) ?>
                                             </td>
 
@@ -783,20 +879,31 @@ if ($latest) {
                             </tbody>
                         </table>
 
-                        <div class="d-flex justify-content-end gap-2 mt-3">
+                        <div class="table-pagination">
+                            <span class="pagination-summary">
+                                Page <?= $historyPage ?> of <?= $historyTotalPages ?>
+                            </span>
+                            <div class="d-flex gap-2">
 
-                            <?php if ($historyPage > 1): ?>
-                                <a href="<?= htmlspecialchars(buildUrl(['history_page' => $historyPage - 1 ])) ?>#historical-data"
-                                class="pagination-btn">
-                                    Previous
-                                </a>
-                            <?php endif; ?>
+                                <?php if ($historyPage > 1): ?>
+                                    <a href="<?= htmlspecialchars(buildUrl(['history_page' => $historyPage - 1 ])) ?>#historical-data"
+                                    class="pagination-btn">
+                                        Previous
+                                    </a>
+                                <?php else: ?>
+                                    <span class="pagination-btn disabled" aria-disabled="true">Previous</span>
+                                <?php endif; ?>
 
-                                <a href="<?= htmlspecialchars(buildUrl(['history_page' => $historyPage + 1])) ?>#historical-data"
-                                class="pagination-btn">
-                                    Next
-                                </a>
+                                <?php if ($historyPage < $historyTotalPages): ?>
+                                    <a href="<?= htmlspecialchars(buildUrl(['history_page' => $historyPage + 1])) ?>#historical-data"
+                                    class="pagination-btn">
+                                        Next
+                                    </a>
+                                <?php else: ?>
+                                    <span class="pagination-btn disabled" aria-disabled="true">Next</span>
+                                <?php endif; ?>
 
+                            </div>
                         </div>
                     </div>
                 </div>
